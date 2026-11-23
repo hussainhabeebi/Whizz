@@ -13,7 +13,15 @@ const { matchRead, matchWrite } = require('./syncableResources');
 
 const DIST_DIR = path.join(__dirname, '..', 'dist');
 const STATIC_EXTRA = { '/pairing.html': path.join(__dirname, 'pairing.html') };
-const NETWORK_TIMEOUT_MS = 8000;
+// 8s was tuned for "is this a dead connection" offline-detection, but a plain pass-through
+// call (proxyPassthrough) can legitimately take much longer than that — e.g. Chatwoot's own
+// conversation list walks every page to get an accurate count, across however many inboxes
+// are configured, for each status requested. A browser hitting the real site directly has
+// no equivalent client-side cutoff at all and just waits; this one was firing a false
+// "needs an internet connection" on a perfectly live connection that was simply still
+// working. 45s comfortably covers that without leaving a truly dead connection to hang
+// near-indefinitely.
+const NETWORK_TIMEOUT_MS = 45000;
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'application/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
 
