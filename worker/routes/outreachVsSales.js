@@ -34,6 +34,28 @@ function mondayOf(dateStr) {
   return isoDate(d);
 }
 
+// Shared by the main (user-selectable) range and the fixed last-30-days new-account
+// window below — same two queries, different date bounds.
+async function fetchOutreachRaw(env, from, to, brand, platform) {
+  const [waResult, emailResult] = await Promise.all([
+    env.DB.prepare(`
+      SELECT o.contactId contactId, o.platform platform, o.campaignType campaignType, o.sentAt sentAt,
+        c.brand brand, c.contactName contactName
+      FROM outreach_log o JOIN contacts c ON c.id = o.contactId
+      WHERE date(o.sentAt) BETWEEN ?1 AND ?2
+    `).bind(from, to).all(),
+    env.DB.prepare(`
+      SELECT es.contactId contactId, es.createdAt sentAt, c.brand brand, c.contactName contactName
+      FROM email_sends es JOIN contacts c ON c.id = es.contactId
+      WHERE es.contactId IS NOT NULL AND date(es.createdAt) BETWEEN ?1 AND ?2
+    `).bind(from, to).all(),
+  ]);
+  return [
+    ...(waResult.results || []).map(r => ({ ...r, platform: r.platform || 'WhatsApp' })),
+    ...(emailResult.results || []).map(r => ({ ...r, platform: 'Email', campaignType: 'email' })),
+  ].filter(r => matchesFilter(r.brand, brand) && matchesFilter(r.platform, platform));
+}
+
 export async function handleOutreachVsSalesReport(request, env) {
   const user = await currentUser(request, env);
   if (!requireAdminOrManager(user)) return json({ error: 'Manager or Administrator access required.' }, 403);
@@ -48,21 +70,18 @@ export async function handleOutreachVsSalesReport(request, env) {
   const granularity = rangeDays > 31 ? 'weekly' : 'daily';
   const bucketOf = (dateStr) => (granularity === 'weekly' ? mondayOf(dateStr) : String(dateStr).slice(0, 10));
 
-  const [waResult, emailResult, salesResult] = await Promise.all([
-    env.DB.prepare(`
-      SELECT o.contactId contactId, o.platform platform, o.campaignType campaignType, o.sentAt sentAt,
-        c.brand brand, c.contactName contactName
-      FROM outreach_log o JOIN contacts c ON c.id = o.contactId
-      WHERE date(o.sentAt) BETWEEN ?1 AND ?2
-    `).bind(from, to).all(),
-    env.DB.prepare(`
-      SELECT es.contactId contactId, es.createdAt sentAt, c.brand brand, c.contactName contactName
-      FROM email_sends es JOIN contacts c ON c.id = es.contactId
-      WHERE es.contactId IS NOT NULL AND date(es.createdAt) BETWEEN ?1 AND ?2
-    `).bind(from, to).all(),
+  const today = new Date();
+  const last30From = isoDate(new Date(today.getTime() - 29 * 86400000));
+  const last30To = isoDate(today);
+  const threeMonthsAgo = isoDate(new Date(today.getTime() - 89 * 86400000));
+
+  const [outreachRaw, last30OutreachRaw, salesResult] = await Promise.all([
+    fetchOutreachRaw(env, from, to, brand, platform),
+    fetchOutreachRaw(env, last30From, last30To, brand, platform),
     // Unconditional — every sale, ever — same pattern handleSalesByLeadReport already
-    // uses; the date range is applied in JS below (needed both ways: once bounded to the
-    // report window, and once unbounded for the "any sale ever" conversion check).
+    // uses; the date range is applied in JS below (needed three ways: bounded to the
+    // report window, unbounded for the "any sale ever" conversion check, and to find each
+    // customer's very first invoice ever for the new-account classification below).
     env.DB.prepare(`
       SELECT i.invoiceRef invoiceRef, i.date date, i.invoiceAmount invoiceAmount, i.customerName customerName,
         m.contactId contactId, c.brand brand
@@ -71,11 +90,6 @@ export async function handleOutreachVsSalesReport(request, env) {
       LEFT JOIN contacts c ON c.id = m.contactId
     `).all(),
   ]);
-
-  const outreachRaw = [
-    ...(waResult.results || []).map(r => ({ ...r, platform: r.platform || 'WhatsApp' })),
-    ...(emailResult.results || []).map(r => ({ ...r, platform: 'Email', campaignType: 'email' })),
-  ].filter(r => matchesFilter(r.brand, brand) && matchesFilter(r.platform, platform));
 
   const allSales = salesResult.results || [];
   const salesInRange = allSales.filter(r => r.date && r.date.slice(0, 10) >= from && r.date.slice(0, 10) <= to && matchesFilter(r.brand, brand));
@@ -107,7 +121,39 @@ export async function handleOutreachVsSalesReport(request, env) {
     conversionRate: contactsReached.size ? convertedCount / contactsReached.size : 0,
   };
 
-  // ── By brand/platform ──
+  // ── Outreach vs New Account Sales (fixed last 30 days, independent of the from/to
+  // range above) — a customer counts as a "new account" if their very first invoice ever
+  // landed within the last 3 months. This isolates genuine new-customer acquisition from
+  // a long-standing repeat buyer placing another order, which the broader "any sale ever"
+  // conversion metric above can't tell apart. ──
+  const firstInvoiceDateByCustomer = new Map();
+  for (const r of allSales) {
+    if (!r.date) continue;
+    const prev = firstInvoiceDateByCustomer.get(r.customerName);
+    if (!prev || r.date < prev) firstInvoiceDateByCustomer.set(r.customerName, r.date);
+  }
+  const newAccountCustomerNames = new Set(
+    [...firstInvoiceDateByCustomer.entries()].filter(([, firstDate]) => firstDate >= threeMonthsAgo).map(([name]) => name)
+  );
+  const newAccountSalesInLast30 = allSales.filter(r =>
+    r.date && r.date.slice(0, 10) >= last30From && r.date.slice(0, 10) <= last30To
+    && newAccountCustomerNames.has(r.customerName) && matchesFilter(r.brand, brand)
+  );
+  const newAccountContactIds = new Set(newAccountSalesInLast30.filter(r => r.contactId != null).map(r => r.contactId));
+  const last30ContactsReached = new Set(last30OutreachRaw.map(r => r.contactId));
+  let last30NewAccountReached = 0;
+  for (const id of last30ContactsReached) if (newAccountContactIds.has(id)) last30NewAccountReached++;
+  const newAccountSales = {
+    from: last30From, to: last30To, threeMonthWindowStart: threeMonthsAgo,
+    outreachCount: last30OutreachRaw.length,
+    contactsReached: last30ContactsReached.size,
+    newAccountCount: new Set(newAccountSalesInLast30.map(r => r.customerName)).size,
+    newAccountValue: newAccountSalesInLast30.reduce((s, r) => s + (Number(r.invoiceAmount) || 0), 0),
+    newAccountConversionRate: last30ContactsReached.size ? last30NewAccountReached / last30ContactsReached.size : 0,
+  };
+
+  // ── By brand/platform — includes each segment's own conversion rate and average sale
+  // value (among that segment's own converted contacts), not just raw counts ──
   const segKey = new Map();
   for (const r of outreachRaw) {
     const key = `${r.brand || '(none)'}||${r.platform}`;
@@ -117,7 +163,18 @@ export async function handleOutreachVsSalesReport(request, env) {
     e.contactsReached.add(r.contactId);
   }
   const bySegment = [...segKey.values()]
-    .map(e => ({ brand: e.brand, platform: e.platform, outreachCount: e.outreachCount, contactsReached: e.contactsReached.size }))
+    .map(e => {
+      let convCount = 0, convValue = 0;
+      for (const id of e.contactsReached) {
+        const s = salesByContact.get(id);
+        if (s) { convCount++; convValue += s.totalAmount; }
+      }
+      return {
+        brand: e.brand, platform: e.platform, outreachCount: e.outreachCount, contactsReached: e.contactsReached.size,
+        conversionRate: e.contactsReached.size ? convCount / e.contactsReached.size : 0,
+        avgSaleValue: convCount ? convValue / convCount : 0,
+      };
+    })
     .sort((a, b) => b.outreachCount - a.outreachCount);
 
   // ── Trend ──
@@ -159,5 +216,5 @@ export async function handleOutreachVsSalesReport(request, env) {
     })
     .sort((a, b) => b.outreachCount - a.outreachCount);
 
-  return json({ summary, bySegment, trend, byLead });
+  return json({ summary, newAccountSales, bySegment, trend, byLead });
 }
