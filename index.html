@@ -5914,7 +5914,7 @@ async function apiW(path,method='GET',body=null){const opts={method,headers:{'Co
 // Send From number first"), not just logged.
 async function apiWMsg(path,method='GET',body=null){const opts={method,headers:{'Content-Type':'application/json'}};if(body)opts.body=JSON.stringify(body);const r=await fetch(`/${path}`,opts);const txt=await r.text();let data;try{data=txt?JSON.parse(txt):{};}catch{data={};}if(!r.ok)throw new Error(data.error||'HTTP '+r.status);return data;}
 // Chatwoot (app.aiingo.com), proxied by the Worker at /api/chatwoot/*.
-async function cw(path,method='GET',body=null){const opts={method,headers:{'Content-Type':'application/json'}};if(body)opts.body=JSON.stringify(body);const r=await fetch(`/api/chatwoot/${path}`,opts);const txt=await r.text();let data;try{data=txt?JSON.parse(txt):{};}catch{data={};}if(!r.ok)throw new Error(data.error||'HTTP '+r.status);return data;}
+async function cw(path,method='GET',body=null){const opts={method,headers:{'Content-Type':'application/json'}};if(body)opts.body=JSON.stringify(body);const r=await fetch(`/api/chatwoot/${path}`,opts);const txt=await r.text();let data;try{data=txt?JSON.parse(txt):{};}catch{data={};}if(!r.ok)throw new Error((data.error||'HTTP '+r.status)+(data.detail?' — '+data.detail:''));return data;}
 // WhatsApp template management (create/list/delete), direct to Meta's Graph API —
 // proxied by the Worker at /api/meta-templates*, not n8n. Each template comes back
 // already tagged with the inbox/number it belongs to (straight from its WABA), so no
@@ -6117,15 +6117,17 @@ async function refreshTelegramConversationsList(){
 }
 async function refreshConversations(){
   if(S.convChannel==='telegram'){await refreshTelegramConversationsList();return;}
-  const[o,p,r]=await Promise.all([
-    cw(convQS('open')).catch(()=>({conversations:[]})),
-    cw(convQS('pending')).catch(()=>({conversations:[]})),
-    cw(convQS('resolved')).catch(()=>({conversations:[]}))
-  ]);
+  const results=await Promise.allSettled([cw(convQS('open')),cw(convQS('pending')),cw(convQS('resolved'))]);
+  const[o,p,r]=results.map(res=>res.status==='fulfilled'?res.value:{conversations:[]});
   const merged=[...(o.conversations||[]),...(p.conversations||[]),...(r.conversations||[])];
   S.conversationAssignees=o.assignees||p.assignees||r.assignees||[];
   merged.sort((a,b)=>(b.last_activity||0)-(a.last_activity||0));
   S.cache.conversations=merged;
+  // Surfaced on-screen (not just the console) only when every status came back empty AND
+  // at least one actually failed — a legitimately-empty "Resolved" tab while "Open"
+  // succeeds fine shouldn't look like an error.
+  const errors=results.filter(res=>res.status==='rejected').map(res=>res.reason?.message||'Unknown error');
+  S.convLoadError=(!merged.length&&errors.length)?errors[0]:null;
   renderConvs(merged);
 }
 async function refreshCampaign(){await Promise.all([refreshLeadData(),refreshTemplates(),loadAudienceSegments()]);}
@@ -6535,7 +6537,12 @@ function renderConvs(convs){
     filtered=filtered.filter(c=>(c.contact_name||'').toLowerCase().includes(q)||String(convPhone(c)).toLowerCase().includes(q)||(c.last_message||'').toLowerCase().includes(q));
   }
   document.getElementById('conv-count').textContent=`${filtered.length} operational records`;
-  if(!filtered.length){el.innerHTML=`<div class="thread-empty">${S.convSearch?'No conversations match your search.':'No interactions logged under this state filter'}</div>`;return;}
+  if(!filtered.length){
+    el.innerHTML=S.convLoadError
+      ? `<div class="thread-empty" style="color:var(--red);">Couldn't load conversations: ${_hesc(S.convLoadError)}</div>`
+      : `<div class="thread-empty">${S.convSearch?'No conversations match your search.':'No interactions logged under this state filter'}</div>`;
+    return;
+  }
   // Pinned conversations float to the top, like WhatsApp — stable otherwise (no re-sort
   // by recency here, the incoming order already reflects that).
   const pinned=filtered.filter(c=>S.pinnedConvIds.has(String(c.id)));
