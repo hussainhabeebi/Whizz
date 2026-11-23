@@ -34,6 +34,29 @@ function mondayOf(dateStr) {
   return isoDate(d);
 }
 
+// Actions logUserActivity() records on every send path (campaignSend.js / stagedCampaigns.js
+// / emailCampaigns.js) — this is the TRUE total volume, tracked since long before
+// outreach_log existed and with no gap in coverage, unlike the per-contact tables below.
+// It has no brand column though, so it can only answer "how many were sent", never "to
+// which brand's contacts" — that's exactly the tradeoff: when no brand filter is applied,
+// this is what "Outreach Sent" should mean (total sent = Email + WhatsApp + Staged,
+// reconciling with the pre-existing WhatsApp Number Activity report); the moment a brand
+// filter narrows the view, there's no way to honor it from this table, so the per-contact
+// tables (attributed, but only complete since outreach_log shipped) take over instead.
+const WHATSAPP_ACTIONS = ['campaign_sent', 'template_sent', 'staged_campaign_batch'];
+const EMAIL_ACTIONS = ['email_campaign_sent'];
+async function fetchAggregateOutreachByDay(env, from, to, platform) {
+  const actions = platform === 'WhatsApp' ? WHATSAPP_ACTIONS : platform === 'Email' ? EMAIL_ACTIONS : [...WHATSAPP_ACTIONS, ...EMAIL_ACTIONS];
+  const placeholders = actions.map((_, i) => `?${i + 3}`).join(',');
+  const result = await env.DB.prepare(`
+    SELECT date(createdAt) day, COALESCE(SUM(count),0) total
+    FROM user_activity_log
+    WHERE date(createdAt) BETWEEN ?1 AND ?2 AND action IN (${placeholders})
+    GROUP BY day
+  `).bind(from, to, ...actions).all();
+  return result.results || [];
+}
+
 // Shared by the main (user-selectable) range and the fixed last-30-days new-account
 // window below — same two queries, different date bounds.
 async function fetchOutreachRaw(env, from, to, brand, platform) {
@@ -75,7 +98,8 @@ export async function handleOutreachVsSalesReport(request, env) {
   const last30To = isoDate(today);
   const threeMonthsAgo = isoDate(new Date(today.getTime() - 89 * 86400000));
 
-  const [outreachRaw, last30OutreachRaw, salesResult] = await Promise.all([
+  const useAggregateTotals = brand === 'ALL';
+  const [outreachRaw, last30OutreachRaw, salesResult, aggregateDayRows, aggregateLast30DayRows] = await Promise.all([
     fetchOutreachRaw(env, from, to, brand, platform),
     fetchOutreachRaw(env, last30From, last30To, brand, platform),
     // Unconditional — every sale, ever — same pattern handleSalesByLeadReport already
@@ -89,9 +113,17 @@ export async function handleOutreachVsSalesReport(request, env) {
       LEFT JOIN sales_customer_matches m ON m.customerName = i.customerName
       LEFT JOIN contacts c ON c.id = m.contactId
     `).all(),
+    useAggregateTotals ? fetchAggregateOutreachByDay(env, from, to, platform) : Promise.resolve([]),
+    useAggregateTotals ? fetchAggregateOutreachByDay(env, last30From, last30To, platform) : Promise.resolve([]),
   ]);
 
   const allSales = salesResult.results || [];
+  const totalOutreachCount = useAggregateTotals
+    ? aggregateDayRows.reduce((s, r) => s + (Number(r.total) || 0), 0)
+    : outreachRaw.length;
+  const totalLast30OutreachCount = useAggregateTotals
+    ? aggregateLast30DayRows.reduce((s, r) => s + (Number(r.total) || 0), 0)
+    : last30OutreachRaw.length;
   const salesInRange = allSales.filter(r => r.date && r.date.slice(0, 10) >= from && r.date.slice(0, 10) <= to && matchesFilter(r.brand, brand));
 
   // ── Summary ──
@@ -112,7 +144,12 @@ export async function handleOutreachVsSalesReport(request, env) {
   }
   const summary = {
     from, to, granularity,
-    outreachCount: outreachRaw.length,
+    outreachCount: totalOutreachCount,
+    // 'total' = true send volume (Email + WhatsApp + Staged) from user_activity_log,
+    // reconciling with WhatsApp Number Activity; 'attributed' = per-contact tracking only
+    // (since outreach_log shipped), used whenever a brand filter narrows the view since
+    // the aggregate log has no brand to filter by.
+    outreachSource: useAggregateTotals ? 'total' : 'attributed',
     contactsReached: contactsReached.size,
     salesCount: salesInRange.length,
     salesValue: salesInRange.reduce((s, r) => s + (Number(r.invoiceAmount) || 0), 0),
@@ -145,7 +182,8 @@ export async function handleOutreachVsSalesReport(request, env) {
   for (const id of last30ContactsReached) if (newAccountContactIds.has(id)) last30NewAccountReached++;
   const newAccountSales = {
     from: last30From, to: last30To, threeMonthWindowStart: threeMonthsAgo,
-    outreachCount: last30OutreachRaw.length,
+    outreachCount: totalLast30OutreachCount,
+    outreachSource: useAggregateTotals ? 'total' : 'attributed',
     contactsReached: last30ContactsReached.size,
     newAccountCount: new Set(newAccountSalesInLast30.map(r => r.customerName)).size,
     newAccountValue: newAccountSalesInLast30.reduce((s, r) => s + (Number(r.invoiceAmount) || 0), 0),
@@ -177,12 +215,22 @@ export async function handleOutreachVsSalesReport(request, env) {
     })
     .sort((a, b) => b.outreachCount - a.outreachCount);
 
-  // ── Trend ──
+  // ── Trend — outreachCount per bucket uses the same source as the summary tile above
+  // (true total when unfiltered by brand, attributed-only when a brand filter is set), so
+  // the two numbers always reconcile with each other. ──
   const trendMap = new Map();
-  for (const r of outreachRaw) {
-    const b = bucketOf(r.sentAt);
-    if (!trendMap.has(b)) trendMap.set(b, { bucket: b, outreachCount: 0, salesCount: 0, salesValue: 0 });
-    trendMap.get(b).outreachCount++;
+  if (useAggregateTotals) {
+    for (const r of aggregateDayRows) {
+      const b = bucketOf(r.day);
+      if (!trendMap.has(b)) trendMap.set(b, { bucket: b, outreachCount: 0, salesCount: 0, salesValue: 0 });
+      trendMap.get(b).outreachCount += Number(r.total) || 0;
+    }
+  } else {
+    for (const r of outreachRaw) {
+      const b = bucketOf(r.sentAt);
+      if (!trendMap.has(b)) trendMap.set(b, { bucket: b, outreachCount: 0, salesCount: 0, salesValue: 0 });
+      trendMap.get(b).outreachCount++;
+    }
   }
   for (const r of salesInRange) {
     const b = bucketOf(r.date);

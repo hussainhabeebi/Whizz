@@ -1927,7 +1927,7 @@ body.dark{
                 Download Report
               </button>
             </div>
-            <div class="fi-hint" style="margin-bottom:12px;">"Converted" counts a contact reached in this range who has ANY recorded sale, any time — a sale often lands after the outreach that led to it. WhatsApp per-lead detail only covers sends made since this report shipped; nothing retroactive.</div>
+            <div class="fi-hint" style="margin-bottom:12px;">"Outreach Sent" is the true total (Email+WhatsApp+Staged) when no brand filter is applied; filtering to one brand switches it to attributed sends only, since brand isn't tracked for older sends. "Contacts Reached" and the per-lead/segment tables always use attributed tracking (sends since Nov 20), so they'll undercount relative to the total — nothing retroactive. "Converted" counts a contact reached in this range who has ANY recorded sale, any time — a sale often lands after the outreach that led to it.</div>
             <div id="ovs-content"><div class="empty-state">Click Apply to load</div></div>
           </div>
         </div>
@@ -6312,8 +6312,9 @@ function renderOutreachVsSalesReport(){
   const{summary,newAccountSales:na,bySegment,trend,byLead}=d;
   const pct=n=>`${(n*100).toFixed(1)}%`;
   const money=n=>Number(n||0).toLocaleString(undefined,{maximumFractionDigits:0});
+  const sourceNote=s=>s==='total'?'total sent — Email+WhatsApp+Staged':'attributed sends only, since Nov 20';
   const tiles=[
-    ['Outreach Sent',summary.outreachCount.toLocaleString(),'amber'],
+    [`Outreach Sent <span style="font-weight:400;color:var(--text3);">(${sourceNote(summary.outreachSource)})</span>`,summary.outreachCount.toLocaleString(),'amber'],
     ['Contacts Reached',summary.contactsReached.toLocaleString(),'blue'],
     ['Sales Invoices',summary.salesCount.toLocaleString(),'green'],
     ['Sales Value',money(summary.salesValue),'green'],
@@ -6322,7 +6323,7 @@ function renderOutreachVsSalesReport(){
   ];
   const tileHtml=tiles.map(([label,value,color])=>`<div class="stat-card ${color}" style="padding:12px 14px;"><div class="s-label">${label}</div><div class="s-value">${value}</div></div>`).join('');
   const naTiles=na?[
-    ['Outreach Sent',na.outreachCount.toLocaleString(),'amber'],
+    [`Outreach Sent <span style="font-weight:400;color:var(--text3);">(${sourceNote(na.outreachSource)})</span>`,na.outreachCount.toLocaleString(),'amber'],
     ['Contacts Reached',na.contactsReached.toLocaleString(),'blue'],
     ['New Accounts',na.newAccountCount.toLocaleString(),'green'],
     ['New Account Value',money(na.newAccountValue),'green'],
@@ -6362,6 +6363,7 @@ function buildOutreachVsSalesReportHtml(d){
   const{summary,newAccountSales:na,bySegment,trend,byLead}=d;
   const pct=n=>`${(n*100).toFixed(1)}%`;
   const money=n=>Number(n||0).toLocaleString(undefined,{maximumFractionDigits:0});
+  const sourceNote=s=>s==='total'?'total sent — Email+WhatsApp+Staged':'attributed sends only, since Nov 20';
   const segRows=(bySegment||[]).map(s=>`<tr><td>${_hesc(s.brand)}</td><td>${_hesc(s.platform)}</td><td>${s.outreachCount}</td><td>${s.contactsReached}</td><td>${pct(s.conversionRate)}</td><td>${money(s.avgSaleValue)}</td></tr>`).join('')||'<tr><td colspan="6" style="text-align:center;color:#94a3b8;">No outreach in this range.</td></tr>';
   const trendRows=(trend||[]).map(t=>`<tr><td>${_hesc(t.bucket)}</td><td>${t.outreachCount}</td><td>${t.salesCount}</td><td>${money(t.salesValue)}</td></tr>`).join('')||'<tr><td colspan="4" style="text-align:center;color:#94a3b8;">No activity in this range.</td></tr>';
   const leadRows=(byLead||[]).map(l=>`<tr><td>${_hesc(l.contactName)}</td><td>${_hesc(l.brand)}</td><td>${_hesc((l.platforms||[]).join(', '))}</td><td>${l.outreachCount}</td><td>${l.lastOutreachAt?new Date(l.lastOutreachAt).toLocaleDateString():'—'}</td><td>${l.salesInvoiceCount}</td><td>${money(l.salesValue)}</td><td>${l.converted?'Yes':'No'}</td></tr>`).join('')||'<tr><td colspan="8" style="text-align:center;color:#94a3b8;">No leads reached in this range.</td></tr>';
@@ -6407,14 +6409,14 @@ td{padding:9px 10px;border-bottom:1px solid #f1f3f7;}
     </div>
   </div>
   <div class="kpi-grid">
-    <div class="kpi-card amber"><div class="kpi-label">Outreach Sent</div><div class="kpi-value">${summary.outreachCount.toLocaleString()}</div><div class="kpi-sub">${summary.contactsReached.toLocaleString()} contacts reached</div></div>
+    <div class="kpi-card amber"><div class="kpi-label">Outreach Sent (${sourceNote(summary.outreachSource)})</div><div class="kpi-value">${summary.outreachCount.toLocaleString()}</div><div class="kpi-sub">${summary.contactsReached.toLocaleString()} contacts reached</div></div>
     <div class="kpi-card green"><div class="kpi-label">Sales Invoices</div><div class="kpi-value">${summary.salesCount.toLocaleString()}</div><div class="kpi-sub">${money(summary.salesValue)} in this range</div></div>
     <div class="kpi-card blue"><div class="kpi-label">Conversion Rate</div><div class="kpi-value">${pct(summary.conversionRate)}</div><div class="kpi-sub">${summary.convertedContacts.toLocaleString()} converted · ${money(summary.convertedValue)} value</div></div>
   </div>
   ${na?`<div class="section">
     <div class="section-title">Outreach vs New Account Sales (Last 30 Days)</div>
     <div class="kpi-grid" style="grid-template-columns:repeat(5,1fr);">
-      <div class="kpi-card amber"><div class="kpi-label">Outreach Sent</div><div class="kpi-value" style="font-size:20px;">${na.outreachCount.toLocaleString()}</div></div>
+      <div class="kpi-card amber"><div class="kpi-label">Outreach Sent (${sourceNote(na.outreachSource)})</div><div class="kpi-value" style="font-size:20px;">${na.outreachCount.toLocaleString()}</div></div>
       <div class="kpi-card blue"><div class="kpi-label">Contacts Reached</div><div class="kpi-value" style="font-size:20px;">${na.contactsReached.toLocaleString()}</div></div>
       <div class="kpi-card green"><div class="kpi-label">New Accounts</div><div class="kpi-value" style="font-size:20px;">${na.newAccountCount.toLocaleString()}</div></div>
       <div class="kpi-card green"><div class="kpi-label">New Account Value</div><div class="kpi-value" style="font-size:20px;">${money(na.newAccountValue)}</div></div>
