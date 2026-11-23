@@ -172,11 +172,15 @@ export async function handleOutreachVsSalesReport(request, env) {
   const newAccountCustomerNames = new Set(
     [...firstInvoiceDateByCustomer.entries()].filter(([, firstDate]) => firstDate >= threeMonthsAgo).map(([name]) => name)
   );
+  // contactId != null restricts this to invoices actually matched to a CRM lead — an
+  // invoice whose customerName was never reviewed/matched (see sales_customer_matches)
+  // isn't one of "our leads" and shouldn't inflate a count that's meant to answer "how
+  // many of our own leads became new customers".
   const newAccountSalesInLast30 = allSales.filter(r =>
     r.date && r.date.slice(0, 10) >= last30From && r.date.slice(0, 10) <= last30To
-    && newAccountCustomerNames.has(r.customerName) && matchesFilter(r.brand, brand)
+    && r.contactId != null && newAccountCustomerNames.has(r.customerName) && matchesFilter(r.brand, brand)
   );
-  const newAccountContactIds = new Set(newAccountSalesInLast30.filter(r => r.contactId != null).map(r => r.contactId));
+  const newAccountContactIds = new Set(newAccountSalesInLast30.map(r => r.contactId));
   const last30ContactsReached = new Set(last30OutreachRaw.map(r => r.contactId));
   let last30NewAccountReached = 0;
   for (const id of last30ContactsReached) if (newAccountContactIds.has(id)) last30NewAccountReached++;
@@ -185,7 +189,7 @@ export async function handleOutreachVsSalesReport(request, env) {
     outreachCount: totalLast30OutreachCount,
     outreachSource: useAggregateTotals ? 'total' : 'attributed',
     contactsReached: last30ContactsReached.size,
-    newAccountCount: new Set(newAccountSalesInLast30.map(r => r.customerName)).size,
+    newAccountCount: newAccountContactIds.size,
     newAccountValue: newAccountSalesInLast30.reduce((s, r) => s + (Number(r.invoiceAmount) || 0), 0),
     newAccountConversionRate: last30ContactsReached.size ? last30NewAccountReached / last30ContactsReached.size : 0,
   };
