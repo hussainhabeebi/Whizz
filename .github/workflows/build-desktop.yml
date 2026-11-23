@@ -7,7 +7,12 @@ name: Build Desktop App
 on:
   push:
     branches: [main]
-    paths: ['desktop/**']
+    # desktop/scripts/copy-index-html.js bakes index.html (+ lead-intelligence.html, js/,
+    # css/) into the installer at build time — the desktop app never fetches these live
+    # from the hosted site, so a change to any of them needs a new build too, not just a
+    # change under desktop/ itself, or an installed app silently keeps running a stale copy
+    # indefinitely with no way to tell.
+    paths: ['desktop/**', 'index.html', 'lead-intelligence.html', 'js/**', 'css/**']
   workflow_dispatch: {}
 
 permissions:
