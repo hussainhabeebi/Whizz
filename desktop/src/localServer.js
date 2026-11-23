@@ -13,15 +13,20 @@ const { matchRead, matchWrite } = require('./syncableResources');
 
 const DIST_DIR = path.join(__dirname, '..', 'dist');
 const STATIC_EXTRA = { '/pairing.html': path.join(__dirname, 'pairing.html') };
-// 8s was tuned for "is this a dead connection" offline-detection, but a plain pass-through
-// call (proxyPassthrough) can legitimately take much longer than that — e.g. Chatwoot's own
-// conversation list walks every page to get an accurate count, across however many inboxes
-// are configured, for each status requested. A browser hitting the real site directly has
-// no equivalent client-side cutoff at all and just waits; this one was firing a false
-// "needs an internet connection" on a perfectly live connection that was simply still
-// working. 45s comfortably covers that without leaving a truly dead connection to hang
-// near-indefinitely.
-const NETWORK_TIMEOUT_MS = 45000;
+// Two different budgets, not one — raising the old flat 8s to a single bigger number
+// (tried: 45s) still wasn't enough and missed the actual point. A syncable read has a
+// local cache to fall back to, so a SHORT timeout is the right call: showing cached data
+// quickly beats a long wait for a live answer that might not even be needed. A plain
+// pass-through call (proxyPassthrough) has no cache at all — Chatwoot's own conversation
+// list walks every page to get an accurate count, across however many inboxes are
+// configured, for each status requested, and that can legitimately run well past a
+// minute. A browser hitting the real site directly has no client-side cutoff whatsoever
+// and simply waits for however long the real answer takes; PASSTHROUGH_TIMEOUT_MS is set
+// generously long specifically to match that reference behavior, not to second-guess it —
+// it exists only so a truly dead connection doesn't hang the renderer forever, not to cut
+// off a slow-but-working one.
+const SYNCABLE_TIMEOUT_MS = 15000;
+const PASSTHROUGH_TIMEOUT_MS = 120000;
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'application/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
 
@@ -46,9 +51,9 @@ function describeFetchError(err) {
   return (err && err.message) || String(err);
 }
 
-async function fetchWithTimeout(url, options) {
+async function fetchWithTimeout(url, options, timeoutMs = SYNCABLE_TIMEOUT_MS) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), NETWORK_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(url, { ...options, signal: controller.signal });
   } finally {
@@ -220,7 +225,7 @@ async function handleSyncableWrite(res, write, cacheKeyBase, baseUrl, token, req
 
 async function proxyPassthrough(res, baseUrl, token, req, bodyBuffer) {
   try {
-    const upstream = await fetchWithTimeout(`${baseUrl}${req.url}`, { method: req.method, headers: buildForwardHeaders(req, token), body: bodyBuffer });
+    const upstream = await fetchWithTimeout(`${baseUrl}${req.url}`, { method: req.method, headers: buildForwardHeaders(req, token), body: bodyBuffer }, PASSTHROUGH_TIMEOUT_MS);
     const text = await upstream.text();
     const headers = {};
     upstream.headers.forEach((v, k) => { if (!['content-encoding', 'content-length', 'transfer-encoding'].includes(k)) headers[k] = v; });
