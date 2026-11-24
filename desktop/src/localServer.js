@@ -176,10 +176,43 @@ function serveFromCache(res, cacheKey, reason) {
   }
 }
 
+// Fetches fresh data and, if it's actually usable, updates the cache for whoever reads
+// this resource next. No `res` involved — nothing is waiting on this, so a slow or failed
+// attempt here is invisible to the renderer entirely; it just means the cache stays as it
+// was until the next revalidation succeeds.
+async function revalidateCache(resource, cacheKey, cacheKeyBase, baseUrl, token, headers) {
+  try {
+    const upstream = await fetchWithTimeout(`${baseUrl}${cacheKeyBase}`, { headers }, resource.timeoutMs || SYNCABLE_TIMEOUT_MS);
+    const text = await upstream.text();
+    if (upstream.ok && isUsableJsonBody(text)) db.setCache(cacheKey, text, upstream.status);
+  } catch (_) { /* best-effort */ }
+}
+
 async function handleSyncableRead(res, resource, cacheKeyBase, baseUrl, token, req) {
   const cacheKey = `${resource.key}::${cacheKeyBase}`;
+  const headers = buildForwardHeaders(req, token);
+
+  // Cache-first: if there's already something usable, serve it immediately — the renderer
+  // never waits on a network round-trip for data it already has, however long that
+  // round-trip would actually take. A live refresh still happens, just quietly in the
+  // background, so the NEXT read (the next poll tick, the next time this view opens)
+  // picks up whatever changed instead of this one blocking on it. A write still clears
+  // this resource's cache outright (see handleSyncableWrite), so the read immediately
+  // after a change correctly falls through to the blocking path below and gets the real
+  // post-write state, not a stale pre-write response.
+  const cached = db.getCache(cacheKey);
+  if (cached && isUsableJsonBody(cached.body)) {
+    res.writeHead(cached.status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-whizz-offline-cache': cached.dirty ? 'dirty' : 'fresh' });
+    res.end(cached.body);
+    revalidateCache(resource, cacheKey, cacheKeyBase, baseUrl, token, headers);
+    return;
+  }
+
+  // Nothing usable cached yet (first-ever load of this resource, or it was just
+  // invalidated by a write) — there's nothing to show instantly, so this one request has
+  // to actually wait for a live answer.
   try {
-    const upstream = await fetchWithTimeout(`${baseUrl}${cacheKeyBase}`, { headers: buildForwardHeaders(req, token) }, resource.timeoutMs || SYNCABLE_TIMEOUT_MS);
+    const upstream = await fetchWithTimeout(`${baseUrl}${cacheKeyBase}`, { headers }, resource.timeoutMs || SYNCABLE_TIMEOUT_MS);
     const text = await upstream.text();
     if (!upstream.ok) {
       // A real error response (403, 500, …) — forward it as-is so the renderer sees the
