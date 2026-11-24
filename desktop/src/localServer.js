@@ -179,7 +179,7 @@ function serveFromCache(res, cacheKey, reason) {
 async function handleSyncableRead(res, resource, cacheKeyBase, baseUrl, token, req) {
   const cacheKey = `${resource.key}::${cacheKeyBase}`;
   try {
-    const upstream = await fetchWithTimeout(`${baseUrl}${cacheKeyBase}`, { headers: buildForwardHeaders(req, token) });
+    const upstream = await fetchWithTimeout(`${baseUrl}${cacheKeyBase}`, { headers: buildForwardHeaders(req, token) }, resource.timeoutMs || SYNCABLE_TIMEOUT_MS);
     const text = await upstream.text();
     if (!upstream.ok) {
       // A real error response (403, 500, …) — forward it as-is so the renderer sees the
