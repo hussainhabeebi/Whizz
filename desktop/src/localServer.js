@@ -176,16 +176,36 @@ function serveFromCache(res, cacheKey, reason) {
   }
 }
 
+// Per-cacheKey revalidation bookkeeping: without this, a UI that polls the same cached
+// endpoint every few seconds (or has several windows/views open on it at once) would fire
+// one brand-new live request to the Worker per poll, per window — every single cache-hit
+// read, unthrottled. That's real, metered load on the Worker (and its D1 database) for
+// data that hasn't had time to change. A revalidation already running for this key, or one
+// that finished only moments ago, means the cache is already as fresh as it's about to get
+// — so skip firing another, rather than stacking redundant live calls underneath however
+// often the renderer happens to read this resource.
+const REVALIDATE_MIN_INTERVAL_MS = 20000;
+const revalidationInFlight = new Set();
+const lastRevalidatedAt = new Map();
+
 // Fetches fresh data and, if it's actually usable, updates the cache for whoever reads
 // this resource next. No `res` involved — nothing is waiting on this, so a slow or failed
 // attempt here is invisible to the renderer entirely; it just means the cache stays as it
 // was until the next revalidation succeeds.
 async function revalidateCache(resource, cacheKey, cacheKeyBase, baseUrl, token, headers) {
+  if (revalidationInFlight.has(cacheKey)) return;
+  const last = lastRevalidatedAt.get(cacheKey) || 0;
+  if (Date.now() - last < REVALIDATE_MIN_INTERVAL_MS) return;
+  revalidationInFlight.add(cacheKey);
   try {
     const upstream = await fetchWithTimeout(`${baseUrl}${cacheKeyBase}`, { headers }, resource.timeoutMs || SYNCABLE_TIMEOUT_MS);
     const text = await upstream.text();
     if (upstream.ok && isUsableJsonBody(text)) db.setCache(cacheKey, text, upstream.status);
   } catch (_) { /* best-effort */ }
+  finally {
+    lastRevalidatedAt.set(cacheKey, Date.now());
+    revalidationInFlight.delete(cacheKey);
+  }
 }
 
 async function handleSyncableRead(res, resource, cacheKeyBase, baseUrl, token, req) {

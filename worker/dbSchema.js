@@ -41,7 +41,13 @@ function schemaTasks(env) {
         ['createdAt', 'TEXT'], ['updatedAt', 'TEXT'],
         ['allowedInboxes', "TEXT NOT NULL DEFAULT '[]'"],
       ]);
-      await env.DB.prepare("UPDATE users SET teamId=COALESCE(NULLIF(teamId,''),'sales'), createdAt=COALESCE(createdAt,CURRENT_TIMESTAMP), updatedAt=COALESCE(updatedAt,CURRENT_TIMESTAMP)").run();
+      // One-time backfill for rows predating these columns — WHERE here isn't optional:
+      // this runs on every cold Worker isolate (repairSchema() has no longer-lived memory
+      // of "already backfilled" across isolates), so without a filter it rewrites every
+      // row, every single cold start, forever, with the exact same values each time. D1
+      // bills on rows written regardless of whether the value actually changed, so that
+      // was silently metering the whole users table on every cold start.
+      await env.DB.prepare("UPDATE users SET teamId=COALESCE(NULLIF(teamId,''),'sales'), createdAt=COALESCE(createdAt,CURRENT_TIMESTAMP), updatedAt=COALESCE(updatedAt,CURRENT_TIMESTAMP) WHERE teamId='' OR teamId IS NULL OR createdAt IS NULL OR updatedAt IS NULL").run();
     },
 
     async () => {
@@ -65,7 +71,9 @@ function schemaTasks(env) {
         ['volzaUrl', "TEXT NOT NULL DEFAULT ''"], ['directoryUrl', "TEXT NOT NULL DEFAULT ''"],
         ['directoryDescription', "TEXT NOT NULL DEFAULT ''"],
       ]);
-      await env.DB.prepare('UPDATE contacts SET createdAt=COALESCE(createdAt,CURRENT_TIMESTAMP), updatedAt=COALESCE(updatedAt,CURRENT_TIMESTAMP)').run();
+      // Same one-time-backfill reasoning as the users table above — unguarded, this rewrote
+      // every row of the single biggest table in the database on every cold isolate start.
+      await env.DB.prepare('UPDATE contacts SET createdAt=COALESCE(createdAt,CURRENT_TIMESTAMP), updatedAt=COALESCE(updatedAt,CURRENT_TIMESTAMP) WHERE createdAt IS NULL OR updatedAt IS NULL').run();
       await safeRun(env, 'CREATE INDEX IF NOT EXISTS idx_contacts_platform_source_id ON contacts(platform, sourceId)');
     },
 
